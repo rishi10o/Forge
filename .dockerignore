@@ -1,0 +1,14 @@
+# The build needs pyproject.toml, uv.lock, app/, worker/, migrations/, alembic.ini.
+# Everything else is either irrelevant to it or actively harmful in an image.
+*
+!app/
+!worker/
+!migrations/
+!alembic.ini
+!pyproject.toml
+!uv.lock
+
+# Byte-compiled artefacts from the host would shadow the image's own, and a macOS
+# .venv cannot run on linux at all.
+**/__pycache__/
+**/*.py[cod]

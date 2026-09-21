@@ -9,6 +9,9 @@ env/
 # Environment
 .env
 
+# Corporate TLS-proxy roots, supplied per machine to the image build
+certs/
+
 # IDE
 .vscode/*
 !.vscode/settings.json
