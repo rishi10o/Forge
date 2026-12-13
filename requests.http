@@ -1,0 +1,26 @@
+@baseUrl = http://localhost:8000
+
+### Create a job
+# @name createJob
+POST {{baseUrl}}/jobs
+Content-Type: application/json
+
+{
+  "payload": { "text": "summarize this document" }
+}
+
+### Get one job by id
+# Paste an id returned from "Create a job" above.
+GET {{baseUrl}}/jobs/REPLACE_WITH_JOB_ID
+
+### Get the job that was just created
+# NOTE: This reuses the id from the "Create a job" request above, so you must
+# click "Send Request" on createJob FIRST in this session. Otherwise you'll see
+# "Request 'createJob' has not been sent". (Or just use the manual GET above.)
+GET {{baseUrl}}/jobs/{{createJob.response.body.id}}
+
+### List recent jobs (default limit 20)
+GET {{baseUrl}}/jobs
+
+### List recent jobs with a custom limit
+GET {{baseUrl}}/jobs?limit=5

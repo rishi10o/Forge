@@ -79,4 +79,18 @@ class Job(Base):
         # standalone status index rather than joining it: status is the leftmost
         # column, so status-only lookups still use this one.
         Index("ix_jobs_status_available_at", "status", "available_at"),
+        # claim_next stops after a few rows ordered by created_at. Once most of the
+        # table is completed work, a partial index is the one that stays small
+        # enough to walk in that order.
+        Index(
+            "ix_jobs_pending_created_at",
+            "created_at",
+            postgresql_where=text("status = 'pending'::jobstatus"),
+        ),
+        # Same shape for the reaper, which orders expired locks by locked_at.
+        Index(
+            "ix_jobs_processing_locked_at",
+            "locked_at",
+            postgresql_where=text("status = 'processing'::jobstatus"),
+        ),
     )
