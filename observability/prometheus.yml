@@ -1,0 +1,43 @@
+global:
+  # A benchmark run is measured in minutes, and the interesting part of an overload
+  # is the first few seconds of it. The default 15s would render that as one point.
+  scrape_interval: 2s
+  scrape_timeout: 2s
+  external_labels:
+    env: compose
+
+scrape_configs:
+  - job_name: api
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["api:8000"]
+
+  # Workers are replicas of one service, so there is no target list to maintain and
+  # no fixed set of hostnames to scrape. Docker's embedded DNS returns every replica
+  # address for the service name, so an A-record lookup discovers them: `--scale
+  # worker=8` is picked up on the next scrape with no config change.
+  #
+  # A static `worker:9100` target would look like it worked and be wrong -- that
+  # name resolves to one replica per lookup, so every scrape would land on an
+  # arbitrary worker and the pool's counters would appear to jump backwards.
+  - job_name: worker
+    metrics_path: /metrics
+    dns_sd_configs:
+      - names: ["worker"]
+        type: A
+        port: 9100
+        refresh_interval: 5s
+    relabel_configs:
+      # The discovered address is a container IP that changes on every restart. Left
+      # as-is it would start a new time series per deploy; the pool is what matters,
+      # and PromQL aggregates over the instance label anyway.
+      - source_labels: [__address__]
+        target_label: instance
+
+  - job_name: reaper
+    metrics_path: /metrics
+    dns_sd_configs:
+      - names: ["reaper"]
+        type: A
+        port: 9200
+        refresh_interval: 10s
