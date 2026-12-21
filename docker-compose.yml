@@ -1,0 +1,192 @@
+# The benchmark environment. `docker compose up --scale worker=8` is the scaling
+# experiment, so the worker service carries no host port bindings, no container_name
+# and no fixed identity -- anything unique per container would cap the replica count
+# at one and quietly turn the headline measurement into a single-worker run.
+
+name: forge
+
+x-app: &app
+  build:
+    context: .
+    dockerfile: Dockerfile
+    secrets:
+      - corporate_ca
+  environment: &app-env
+    DATABASE_URL: postgresql+psycopg://forge:forge@postgres:5432/forge
+    REDIS_URL: redis://redis:6379/0
+    LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    MAX_ATTEMPTS: ${MAX_ATTEMPTS:-3}
+    VISIBILITY_TIMEOUT_SECONDS: ${VISIBILITY_TIMEOUT_SECONDS:-60}
+    MAX_QUEUE_DEPTH: ${MAX_QUEUE_DEPTH:-10000}
+    MAX_BATCH_SIZE: ${MAX_BATCH_SIZE:-16}
+    MAX_WAIT_MS: ${MAX_WAIT_MS:-50}
+    CACHE_MAX_ENTRIES: ${CACHE_MAX_ENTRIES:-10000}
+    INFERENCE_THREADS: ${INFERENCE_THREADS:-1}
+  depends_on:
+    postgres:
+      condition: service_healthy
+    redis:
+      condition: service_healthy
+    migrate:
+      condition: service_completed_successfully
+  restart: unless-stopped
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: forge
+      POSTGRES_PASSWORD: forge
+      POSTGRES_DB: forge
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      # Every other service waits on this. Without it the API and eight workers all
+      # race Postgres' first-boot initdb and crash-loop until it happens to win.
+      test: ["CMD-SHELL", "pg_isready -U forge -d forge"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+    command:
+      # The claim query is the hot path and it is one small write per job. Postgres'
+      # defaults assume a spinning disk and 128MB of RAM; these are the two knobs
+      # that stop the database being the bottleneck the benchmark accidentally
+      # measures. Durability is untouched -- fsync stays on, because "no job lost"
+      # is the property under test.
+      - postgres
+      - -c
+      - shared_buffers=256MB
+      - -c
+      - max_connections=200
+      - -c
+      - random_page_cost=1.1
+
+  redis:
+    image: redis:8-alpine
+    ports:
+      - "${REDIS_PORT:-6379}:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+    command:
+      # Redis holds only job ids, and Postgres can rebuild the whole queue from the
+      # jobs table (see the pending sweeper). Persistence would buy nothing and cost
+      # a fork and a disk flush on the queue's hot path.
+      - redis-server
+      - --save
+      - ""
+      - --appendonly
+      - "no"
+      - --maxmemory-policy
+      - noeviction
+
+  # Schema changes run once, in one place, before anything that reads the schema
+  # starts. Running migrations from the API's own startup would mean N replicas
+  # racing each other through the same ALTER TABLE.
+  migrate:
+    <<: *app
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command: ["alembic", "upgrade", "head"]
+    restart: "no"
+
+  api:
+    <<: *app
+    ports:
+      - "${API_PORT:-8000}:8000"
+    command:
+      - uvicorn
+      - app.main:app
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8000"
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - python -c "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:8000/readyz').status==200 else 1)"
+      interval: 5s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+
+  worker:
+    <<: *app
+    command: ["python", "-m", "worker"]
+    stop_signal: SIGTERM
+    # The graceful-shutdown path needs longer than Docker's 10s default: a worker
+    # finishes its in-flight job before exiting, and the drain budget is 30s. A
+    # SIGKILL at 10s is the exact failure the visibility timeout exists to survive,
+    # which makes it the wrong thing to trigger on every ordinary deploy.
+    stop_grace_period: 45s
+    deploy:
+      replicas: ${WORKERS:-2}
+      resources:
+        limits:
+          # One core per worker, matching INFERENCE_THREADS=1. Without a limit,
+          # torch would size its thread pool from the host's core count in every
+          # replica, and eight workers would oversubscribe the machine by 8x --
+          # producing a scaling curve that flattens for a reason that has nothing
+          # to do with the queue.
+          cpus: "${WORKER_CPUS:-1.0}"
+
+  # Expiring a lock is cheap and needs to happen exactly as often as the clock says,
+  # not as often as some worker happens to be idle. Its own process keeps recovery
+  # running when every worker is saturated -- which is when jobs get stranded.
+  reaper:
+    <<: *app
+    command: ["python", "-m", "worker.reaper"]
+    stop_signal: SIGTERM
+    stop_grace_period: 15s
+
+  prometheus:
+    image: prom/prometheus:v3.7.3
+    ports:
+      - "${PROMETHEUS_PORT:-9090}:9090"
+    volumes:
+      - ./observability/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      # A benchmark run is minutes long, so the default 15d retention is pointless
+      # and the default 1m scrape would put four points on a whole experiment.
+      - --storage.tsdb.retention.time=6h
+      - --web.enable-lifecycle
+    depends_on:
+      - api
+
+  grafana:
+    image: grafana/grafana:12.4.1
+    ports:
+      - "${GRAFANA_PORT:-3000}:3000"
+    environment:
+      # Provisioned from files, reachable without a login prompt: a dashboard that
+      # needs a password and six clicks to reach does not get looked at.
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Admin
+      GF_AUTH_DISABLE_LOGIN_FORM: "true"
+      GF_USERS_DEFAULT_THEME: dark
+    volumes:
+      - ./observability/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./observability/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana-data:/var/lib/grafana
+    depends_on:
+      - prometheus
+
+volumes:
+  postgres-data:
+  prometheus-data:
+  grafana-data:
+
+secrets:
+  # Empty unless the build runs behind a TLS-inspecting proxy, in which case
+  # CORPORATE_CA_FILE points at the root that signs the intercepted connections.
+  # Build-time only: nothing at runtime leaves the Compose network.
+  corporate_ca:
+    file: ${CORPORATE_CA_FILE:-/dev/null}
